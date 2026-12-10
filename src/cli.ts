@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { revisions, verify } from "./editions/audit.js";
 import { drawNotice } from "./editions/draw.js";
 import { credits, sourceIssues, trace } from "./editions/evidence.js";
+import { proofOriginal } from "./editions/proof-span.js";
 import { seatOriginal } from "./editions/original-span.js";
 import { publishJSON, readJSON, readMaterials } from "./editions/files.js";
 import { append, inspect, issue, readDocument, type Inspection } from "./editions/snapshot.js";
@@ -22,6 +23,8 @@ const options = {
   seat: { type: "string" },
   from: { type: "string" },
   to: { type: "string" },
+  citation: { type: "string" },
+  kind: { type: "string" },
 } as const;
 
 type Arguments = Partial<Record<keyof typeof options, string>>;
@@ -41,20 +44,27 @@ function integer(value: string, label: string): number {
   return Number(value);
 }
 
+function asOfFromArgs(args: Arguments): number | undefined {
+  if (args.minute === undefined) {
+    return undefined;
+  }
+  return count(integer(args.minute, "minute"), "protection as-of minute", 0, 100_000);
+}
+
 async function originals(args: Arguments) {
   return readMaterials(requireOption(args, "sources"), integer(args.width!, "width"));
 }
 
-async function loadInspection(args: Arguments): Promise<Inspection> {
+async function loadInspection(args: Arguments, asOf?: number): Promise<Inspection> {
   const rules = await readJSON(requireOption(args, "rules"));
-  return inspect(rules, await originals(args));
+  return inspect(rules, await originals(args), asOf);
 }
 
 function write(data: unknown): void {
   process.stdout.write(JSON.stringify(data, null, 2) + "\n");
 }
 
-const commands = ["preview", "trace", "issue", "withdraw", "verify", "compare", "credits", "original"];
+const commands = ["preview", "trace", "issue", "withdraw", "verify", "compare", "credits", "original", "protections", "proof"];
 
 export async function run(argv: string[]): Promise<number> {
   const [command, ...tail] = argv;
@@ -63,22 +73,35 @@ export async function run(argv: string[]): Promise<number> {
   }
   const { values: args } = parseArgs({ args: tail, options, allowPositionals: false });
   if (command === "preview") {
-    const report = await loadInspection(args);
+    const report = await loadInspection(args, asOfFromArgs(args));
+    const { materials: _materials, ...reportView } = report;
     write({
-      report,
+      report: reportView,
       issues: sourceIssues(report.register),
+      protectionIssues: report.protections.issues,
       notices: report.draw.map(drawNotice),
     });
     return report.register.ready ? 0 : 2;
   }
   if (command === "trace") {
-    const report = await loadInspection(args);
+    const report = await loadInspection(args, asOfFromArgs(args));
     write(trace(report, requireOption(args, "entrant"), requireOption(args, "division")));
     return report.register.ready ? 0 : 2;
   }
+  if (command === "protections") {
+    const report = await loadInspection(args, asOfFromArgs(args));
+    write({
+      asOf: report.protections.asOf,
+      configured: report.protections.configured,
+      protections: report.protections,
+      issues: sourceIssues(report.register),
+    });
+    return report.register.ready ? 0 : 2;
+  }
   if (command === "issue") {
-    const report = await loadInspection(args);
-    const release = issue(report, requireOption(args, "name"), integer(requireOption(args, "minute"), "minute"));
+    const minute = integer(requireOption(args, "minute"), "minute");
+    const report = await loadInspection(args, minute);
+    const release = issue(report, requireOption(args, "name"), minute);
     await publishJSON(requireOption(args, "out"), { releases: [release] });
     write({ name: release.sheet.name, digest: release.digest });
     return 0;
@@ -101,6 +124,21 @@ export async function run(argv: string[]): Promise<number> {
     const revised = append(chain, requireOption(args, "name"), minute, data);
     await publishJSON(requireOption(args, "out"), revised);
     write(revised.releases.at(-1));
+    return 0;
+  }
+  if (command === "proof") {
+    const name = token(requireOption(args, "name"), "sheet name");
+    const release = chain.releases.find(row => row.sheet.name === name);
+    if (!release) {
+      throw new Error("no issue named " + name);
+    }
+    const result = await proofOriginal(
+      release,
+      requireOption(args, "sources"),
+      requireOption(args, "citation"),
+      args.kind,
+    );
+    write(result);
     return 0;
   }
   if (command === "credits" || command === "original") {

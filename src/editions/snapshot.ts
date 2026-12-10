@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
-import { allocate, type DivisionList } from "../field/admissions.js";
+import { allocateEntries, type DivisionList } from "../field/admissions.js";
 import { replay, type Register } from "../field/register.js";
+import {
+  buildProtectionReport, effectiveEntries,
+  type ProtectionReport, type ProofSource,
+} from "../field/protections.js";
 import { count, readRules, shape, token, type Rules } from "../field/rules.js";
 import { buildDraw, type Match } from "./draw.js";
 import { readWithdrawals, reviseLists, type Change, type Withdrawal } from "./withdrawals.js";
@@ -9,6 +13,8 @@ import type { InputFile } from "../wire/edition-file.js";
 export interface Inspection {
   rules: Rules;
   register: Register;
+  materials: InputFile[];
+  protections: ProtectionReport;
   files: { name: string; faults: InputFile["faults"] }[];
   lists: DivisionList[];
   draw: Match[];
@@ -22,6 +28,8 @@ export interface Sheet {
   parent: string | null;
   rules: Rules;
   sources: Register["sources"];
+  proofSources: ProofSource[];
+  protections: ProtectionReport;
   lists: DivisionList[];
   draw: Match[];
   withdrawals: Withdrawal[];
@@ -57,13 +65,17 @@ export function digest(value: unknown): string {
   return createHash("sha256").update(stableJSON(value)).digest("hex");
 }
 
-export function inspect(rawRules: unknown, files: InputFile[]): Inspection {
+export function inspect(rawRules: unknown, files: InputFile[], asOf?: number): Inspection {
   const rules = readRules(rawRules);
   const register = replay(rules, files);
-  const lists = allocate(rules, register);
+  const protections = buildProtectionReport(rules, files, asOf, register.active);
+  const entries = effectiveEntries(register.active, protections);
+  const lists = allocateEntries(rules.divisions, entries);
   return {
     rules,
     register,
+    materials: files,
+    protections,
     lists,
     draw: lists.flatMap(buildDraw),
     files: register.sources
@@ -86,6 +98,14 @@ export function issue(report: Inspection, name: unknown, at: unknown): Release {
   if (!report.register.ready) {
     throw new Error("source material cannot be issued");
   }
+  // The protection decision is anchored at the actual issuance minute even when
+  // the report was first previewed at another (or the default) as-of point.
+  let protections = report.protections;
+  let lists = report.lists;
+  if (protections.asOf !== minute) {
+    protections = buildProtectionReport(report.rules, report.materials, minute, report.register.active);
+    lists = allocateEntries(report.rules.divisions, effectiveEntries(report.register.active, protections));
+  }
   return sealed({
     schema: 1,
     event: report.rules.event,
@@ -94,8 +114,10 @@ export function issue(report: Inspection, name: unknown, at: unknown): Release {
     parent: null,
     rules: report.rules,
     sources: report.register.sources,
-    lists: report.lists,
-    draw: report.draw,
+    proofSources: protections.sources,
+    protections,
+    lists,
+    draw: lists.flatMap(buildDraw),
     withdrawals: [],
     changes: [],
   });
@@ -124,6 +146,8 @@ export function revise(
     event: before.event,
     rules: before.rules,
     sources: before.sources,
+    proofSources: before.proofSources,
+    protections: before.protections,
     name: edition,
     minute,
     parent: original.digest,

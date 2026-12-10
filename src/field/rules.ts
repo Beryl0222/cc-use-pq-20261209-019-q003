@@ -51,6 +51,10 @@ export interface Division {
 export interface Rules {
   event: string;
   issuers: string[];
+  /** Organizations authorized to issue qualification (window) proofs. */
+  qualificationIssuers: string[];
+  /** Organizations authorized to issue protection ranking proofs. */
+  rankingIssuers: string[];
   divisions: Division[];
 }
 
@@ -68,9 +72,35 @@ function unique<K>(rows: K[], keyFn: (row: K) => string, name: string): K[] {
   return rows.sort((a, b) => order(keyFn(a), keyFn(b)));
 }
 
+function issuerList(value: Record<string, unknown>, keys: readonly string[], name: string): string[] {
+  let raw: unknown;
+  for (const key of keys) {
+    if (value[key] !== undefined) {
+      raw = value[key];
+      break;
+    }
+  }
+  if (raw === undefined) {
+    return [];
+  }
+  // Proof issuer lists are optional: an empty array means no organization is
+  // authorized for that proof kind (and also makes readRules idempotent on
+  // an already parsed Rules object).
+  if (!Array.isArray(raw) || raw.length > 50) {
+    throw new Error(name + " requires a bounded list");
+  }
+  const rows = raw.map(item => token(item, name));
+  return unique(rows, x => x, name).sort((a, b) => order(a, b));
+}
+
 export function readRules(value: unknown): Rules {
   const rules = shape(value, "rules");
-  permitted(rules, ["event", "issuers", "divisions"], "rules");
+  permitted(rules, [
+    "event", "issuers", "divisions",
+    "qualificationIssuers", "qualifierIssuers", "qualificationOrgs", "qualification",
+    "rankingIssuers", "rankIssuers", "rankingOrgs", "ranking",
+    "proofIssuers",
+  ], "rules");
   const divisions = list(rules.divisions, "divisions", 12).map(raw => {
     const row = shape(raw, "division");
     permitted(row, ["id","slots","protectedSlots","inviteSlots","opens","closes"], "division");
@@ -86,9 +116,34 @@ export function readRules(value: unknown): Rules {
       opens, closes: count(row.closes, "closes", opens + 1, MAX_MINUTE),
     };
   });
+  const proofBlock = rules.proofIssuers !== undefined ? shape(rules.proofIssuers, "proof issuers") : null;
+  const qualificationIssuers = issuerList(
+    rules,
+    ["qualificationIssuers", "qualifierIssuers", "qualificationOrgs", "qualification"],
+    "qualification issuer",
+  );
+  const rankingIssuers = issuerList(
+    rules,
+    ["rankingIssuers", "rankIssuers", "rankingOrgs", "ranking"],
+    "ranking issuer",
+  );
+  if (proofBlock) {
+    const nestedQualification = issuerList(proofBlock, ["qualificationIssuers", "qualification", "qualifiers"], "qualification issuer");
+    const nestedRanking = issuerList(proofBlock, ["rankingIssuers", "ranking", "rankers"], "ranking issuer");
+    if (!qualificationIssuers.length && nestedQualification.length) {
+      qualificationIssuers.push(...nestedQualification);
+      qualificationIssuers.sort(order);
+    }
+    if (!rankingIssuers.length && nestedRanking.length) {
+      rankingIssuers.push(...nestedRanking);
+      rankingIssuers.sort(order);
+    }
+  }
   return {
     event: token(rules.event, "event"),
     issuers: unique(list(rules.issuers, "issuers", 50).map(x => token(x, "issuer")), x => x, "issuer"),
+    qualificationIssuers: [...new Set(qualificationIssuers)].sort(order),
+    rankingIssuers: [...new Set(rankingIssuers)].sort(order),
     divisions: unique(divisions, x => x.id, "division"),
   };
 }

@@ -43,6 +43,12 @@ function groupFiles(rules: Rules, files: InputFile[]): { work: Work[]; sources: 
   const versions = new Map<string, InputFile[]>();
   const index = new Map<string, Source>();
   for (const file of list) {
+    // Proof materials (qualification/ranking certificates) are replayed by the
+    // protection ledger; their delivery stations need not be registration
+    // issuers. Mixed files still contribute their entry commands below.
+    if (file.proofs.length > 0 && file.commands.length === 0) {
+      continue;
+    }
     const h = file.header;
     const row: Source = { name: file.name, issuer: h?.issuer ?? null, edition: h?.edition ?? null,
       state: "unclosed", sha256: file.hash, size: file.size, rows: file.commands.length };

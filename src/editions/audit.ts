@@ -53,7 +53,9 @@ function comparison(actual: Release, expected: Release): Check {
 export function verify(raw: unknown, files: InputFile[]): { verified: boolean; checks: Check[]; rebuilt: Document } {
   const supplied = readDocument(raw);
   const first = supplied.releases[0];
-  const report = inspect(first.sheet.rules, files);
+  // Replay the opening issuance at the exact minute it was sealed so the
+  // receipt cutoff and protection decisions reproduce byte-for-byte.
+  const report = inspect(first.sheet.rules, files, first.sheet.minute);
   let rebuilt = { releases: [issue(report, first.sheet.name, first.sheet.minute)] };
   const checks = [comparison(first, rebuilt.releases[0])];
   for (const release of supplied.releases.slice(1)) {

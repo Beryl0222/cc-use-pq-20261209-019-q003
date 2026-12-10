@@ -35,7 +35,7 @@ function seat(number: number, origin: Lane, entry: Entry | undefined): Seat {
   };
 }
 
-function group(entries: Entry[], division: string): Map<Lane, Entry[]> {
+function group(entries: readonly Entry[], division: string): Map<Lane, Entry[]> {
   const result: Map<Lane, Entry[]> = new Map([
     ["direct", []],
     ["protected", []],
@@ -69,7 +69,7 @@ function take(
   }
 }
 
-export function allocateDivision(rule: Division, entries: Entry[]): DivisionList {
+export function allocateDivision(rule: Division, entries: readonly Entry[]): DivisionList {
   const pools = group(entries, rule.id);
   const direct = pools.get("direct")!;
   const protectedPool = pools.get("protected")!;
@@ -110,7 +110,11 @@ export function buildDivisionList(
 }
 
 export function allocate(rules: Rules, register: Register): DivisionList[] {
-  return rules.divisions.map(division => allocateDivision(division, register.active));
+  return allocateEntries(rules.divisions, register.active);
+}
+
+export function allocateEntries(divisions: readonly Division[], entries: readonly Entry[]): DivisionList[] {
+  return divisions.map(division => allocateDivision(division, entries));
 }
 
 export function reindexReserves(reserves: readonly Reserve[]): Reserve[] {

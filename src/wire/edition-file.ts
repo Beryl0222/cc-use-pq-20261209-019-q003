@@ -27,10 +27,33 @@ export interface Header {
   edition: string;
 }
 
+export type ProofKind = "qualification" | "ranking";
+
+export interface Proof {
+  kind: ProofKind;
+  /** Protection credential number, joining the entry citation. */
+  citation: string;
+  /** Player (entrant id) named by the proof. */
+  id: string;
+  /** Valid minute window, inclusive start and exclusive end. */
+  validFrom: number;
+  validTo: number;
+  /** Minute the material was received by the workbench. */
+  received: number;
+  /** Certificate version within the issuing organization. */
+  version: number;
+  /** Organization that issued the certificate. */
+  issuer: string;
+  /** Protection rank carried by a ranking proof. */
+  rank: number | null;
+  evidence: Evidence;
+}
+
 export interface InputFile {
   name: string;
   header: Header | null;
   commands: Command[];
+  proofs: Proof[];
   faults: { code: string; message?: string; evidence?: Evidence }[];
   size: number;
   hash: string;
@@ -72,11 +95,121 @@ function action(value: Record<string, unknown>, evidence: Evidence): Command {
     rank: count(value.rank, "rank", 1, 100_000), citation, ...common };
 }
 
+const MAX_PROOF_MINUTE = 100_000;
+
+const PROOF_KIND_ALIASES: Record<string, ProofKind> = {
+  qualification: "qualification",
+  qualify: "qualification",
+  qualifier: "qualification",
+  qualifiers: "qualification",
+  eligibility: "qualification",
+  certificate: "qualification",
+  qualificationproof: "qualification",
+  ranking: "ranking",
+  rank: "ranking",
+  ranks: "ranking",
+  rankingproof: "ranking",
+  protectionrank: "ranking",
+};
+
+const PROOF_KEYS = [
+  "kind", "citation", "credential", "credentialId", "credentialNumber", "credentialCode",
+  "proof", "proofNumber", "proofId", "code",
+  "id", "player", "playerId", "entrant", "entrantId", "athlete", "competitor",
+  "validFrom", "validTo", "validStart", "validEnd", "valid_from", "valid_to",
+  "windowStart", "windowEnd", "start", "end", "from", "to", "begin", "finish",
+  "range", "window", "validity", "valid", "period", "interval",
+  "received", "receivedAt", "receivedMinute", "received_at", "arrivedAt", "arrivalMinute",
+  "arrived", "deliveredAt",
+  "version", "revision",
+  "issuer", "issuerName", "organization", "org", "authority", "issuedBy", "issuingOrg",
+  "rank", "rankValue", "place", "position", "rankingRank", "protectionRank",
+];
+
+export function proofKindOf(value: unknown): ProofKind | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const kind = (value as Record<string, unknown>).kind;
+  if (typeof kind !== "string") {
+    return null;
+  }
+  const compact = kind.toLowerCase().replace(/[\s_-]+/g, "");
+  return PROOF_KIND_ALIASES[compact] ?? PROOF_KIND_ALIASES[kind.toLowerCase()] ?? null;
+}
+
+function pickField(row: Record<string, unknown>, keys: readonly string[]): unknown {
+  for (const key of keys) {
+    const value = row[key];
+    if (value !== undefined && value !== null) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function credentialCode(value: unknown): string {
+  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 96 || /\p{Cc}/u.test(value)) {
+    throw new Error("credential must be a short code");
+  }
+  return value.normalize("NFC");
+}
+
+function validWindow(row: Record<string, unknown>): [number, number] {
+  const nested = pickField(row, ["range", "window", "validity", "valid", "period", "interval"]);
+  let from: unknown;
+  let to: unknown;
+  if (Array.isArray(nested) && nested.length === 2) {
+    [from, to] = nested;
+  } else if (nested && typeof nested === "object") {
+    const block = nested as Record<string, unknown>;
+    from = pickField(block, ["from", "start", "validFrom", "begin"]);
+    to = pickField(block, ["to", "end", "validTo", "finish"]);
+  } else {
+    from = pickField(row, ["validFrom", "validStart", "valid_from", "windowStart", "start", "from", "begin"]);
+    to = pickField(row, ["validTo", "validEnd", "valid_to", "windowEnd", "end", "to", "finish"]);
+  }
+  const validFrom = count(from, "valid minute from", 0, MAX_PROOF_MINUTE);
+  const validTo = count(to, "valid minute to", 0, MAX_PROOF_MINUTE);
+  if (validFrom >= validTo) {
+    throw new Error("valid minute range must be ordered");
+  }
+  return [validFrom, validTo];
+}
+
+export function parseProof(value: Record<string, unknown>, evidence: Evidence, header: Header | null): Proof {
+  const kind = proofKindOf(value);
+  if (!kind) {
+    throw new Error("unknown proof kind");
+  }
+  permitted(value, PROOF_KEYS, "proof");
+  const citation = credentialCode(pickField(value, [
+    "citation", "credential", "credentialId", "credentialNumber", "credentialCode",
+    "proof", "proofNumber", "proofId", "code",
+  ]));
+  const id = token(pickField(value, ["id", "player", "playerId", "entrant", "entrantId", "athlete", "competitor"]), "proof player");
+  const [validFrom, validTo] = validWindow(value);
+  const received = count(pickField(value, [
+    "received", "receivedAt", "receivedMinute", "received_at", "arrivedAt",
+    "arrivalMinute", "arrived", "deliveredAt",
+  ]), "proof received minute", 0, MAX_PROOF_MINUTE);
+  const version = count(pickField(value, ["version", "revision"]), "proof version", 1, 10000);
+  const issuerRaw = pickField(value, ["issuer", "issuerName", "organization", "org", "authority", "issuedBy", "issuingOrg"]);
+  const issuer = issuerRaw === undefined || issuerRaw === null
+    ? (header?.issuer ?? (() => { throw new Error("proof issuer is missing"); })())
+    : token(typeof issuerRaw === "string" ? issuerRaw.normalize("NFC") : issuerRaw, "proof issuer");
+  const rank = kind === "ranking"
+    ? count(pickField(value, ["rank", "rankValue", "place", "position", "rankingRank", "protectionRank"]), "protection rank", 1, 100_000)
+    : null;
+  return { kind, citation, id, validFrom, validTo, received, version, issuer, rank, evidence };
+}
+
 export class FileAdmission {
   private readonly reader: RecordReader;
   private readonly body = createHash("sha256");
   private readonly source = createHash("sha256");
   private readonly commands: Command[] = [];
+  private readonly proofs: Proof[] = [];
   private readonly faults: InputFile["faults"] = [];
   private first = true;
   private head: Header | null = null;
@@ -118,7 +251,11 @@ export class FileAdmission {
           throw new Error("too many commands");
         }
         this.body.update(event.payload);
-        this.commands.push(action(value, proof));
+        if (proofKindOf(value)) {
+          this.proofs.push(parseProof(value, proof, this.head));
+        } else {
+          this.commands.push(action(value, proof));
+        }
       }
     } catch (error) {
       this.fault("schema", proof, error);
@@ -149,7 +286,8 @@ export class FileAdmission {
     if (!this.closed) this.fault("missing_close");
     if (!this.head) this.fault("missing_header");
     return this.final = {
-      name: this.fileName, header: this.head, commands: this.commands, faults: this.faults,
+      name: this.fileName, header: this.head, commands: this.commands, proofs: this.proofs,
+      faults: this.faults,
       size: this.size, hash: this.source.digest("hex"), complete: this.faults.length === 0,
     };
   }

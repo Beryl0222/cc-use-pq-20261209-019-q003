@@ -1,4 +1,9 @@
 import type { Entry, Outcome, Register, Source } from "../field/register.js";
+import {
+  protectionOf,
+  type ProtectionDecision,
+  type ProofSource,
+} from "../field/protections.js";
 import { order, token } from "../field/rules.js";
 import type { Evidence } from "../wire/edition-file.js";
 import type { Inspection, Release } from "./snapshot.js";
@@ -16,6 +21,8 @@ export interface Trace {
   current: Position | null;
   actions: Outcome[];
   priorMaterials: Source[];
+  protection: ProtectionDecision | null;
+  proofMaterials: ProofSource[];
 }
 
 function findPriorMaterials(
@@ -56,12 +63,39 @@ export function trace(report: Inspection, who: unknown, group: unknown): Trace {
       citation: entry.citation,
     };
   }
+  const protection = report.protections.decisions
+    .find(decision => decision.id === id && decision.division === division) ?? null;
+  const proofNames = new Set<string>();
+  if (protection) {
+    for (const adopted of Object.values(protection.adopted)) {
+      if (adopted) {
+        proofNames.add(adopted.evidence.name);
+        proofNames.add(adopted.sourceName);
+      }
+    }
+    const credential = report.protections.credentials
+      .find(row => row.citation === protection.citation);
+    if (credential) {
+      for (const kindReport of [credential.qualification, credential.ranking]) {
+        for (const candidate of kindReport.candidates) {
+          proofNames.add(candidate.evidence.name);
+          proofNames.add(candidate.sourceName);
+          for (const copy of candidate.copies) {
+            proofNames.add(copy.name);
+          }
+        }
+      }
+    }
+  }
+  const proofMaterials = report.protections.sources.filter(source => proofNames.has(source.name));
   return {
     id,
     division,
     current: position,
     actions,
     priorMaterials: findPriorMaterials(report.register.sources, actions, entry),
+    protection,
+    proofMaterials,
   };
 }
 
@@ -89,6 +123,7 @@ export function credits(release: Release, division: unknown) {
     throw new Error("unknown division: " + key);
   }
   const byName = new Map(release.sheet.sources.map(source => [source.name, source]));
+  const proofByName = new Map(release.sheet.proofSources.map(source => [source.name, source]));
   return list.seats.flatMap(seat => {
     if (seat.entry === null) {
       return [];
@@ -97,14 +132,39 @@ export function credits(release: Release, division: unknown) {
     if (!source || source.state !== "accepted") {
       throw new Error("seat evidence refers to an absent source");
     }
+    const protection = protectionOf(seat.entry);
+    const proofs = protection
+      ? Object.values(protection.adopted).filter((row): row is NonNullable<typeof row> => !!row)
+        .map(adopted => {
+          const proofSource = proofByName.get(adopted.sourceName);
+          return {
+            kind: adopted.kind,
+            citation: adopted.citation,
+            version: adopted.version,
+            issuer: adopted.issuer,
+            rank: adopted.rank,
+            validFrom: adopted.validFrom,
+            validTo: adopted.validTo,
+            received: adopted.received,
+            evidence: adopted.evidence,
+            sourceName: adopted.sourceName,
+            originalHash: proofSource?.sha256 ?? adopted.sourceSha256,
+            sourceState: proofSource?.state ?? null,
+          };
+        })
+      : [];
     return [{
       id: seat.id,
       seat: seat.number,
       origin: seat.origin,
       entrantLane: seat.entry.lane,
+      declaredLane: (seat.entry as Entry & { declaredLane?: string }).declaredLane ?? seat.entry.lane,
+      protectionValid: protection ? protection.valid : null,
+      protectionReasons: protection?.reasons ?? [],
       evidence: seat.entry.evidence,
       originalHash: source.sha256,
       edition: source.edition,
+      proofs,
     }];
   });
 }
